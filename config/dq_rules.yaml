@@ -1,76 +1,106 @@
 # ============================================================
-# Data Quality Rules
+# Data Quality Rules  (Stage 2+)
 #
-# This file is REQUIRED from Stage 2 onward.
-# The scoring system checks that your pipeline reads DQ logic
-# from this file rather than hardcoding it in Python.
+# The scoring harness reads this file and cross-references it
+# against dq_report.json.  Every issue type must declare a
+# `handling_action` that matches the `handling_action` emitted
+# in the report.
 #
-# Populate this file with the rules your transform.py applies
-# to flag records in the transactions Silver/Gold tables.
-#
-# Structure is flexible — design it to suit your implementation.
-# The example skeleton below shows one common pattern.
+# Vocabulary matches dq_report_template.json _handling_action_reference:
+#   DEDUPLICATED_KEEP_FIRST — duplicate kept (earliest timestamp)
+#   QUARANTINED             — excluded from Silver/Gold entirely
+#   CAST_TO_DECIMAL         — amount string successfully cast, retained
+#   EXCLUDED_CAST_FAILED    — amount string cast failed, excluded
+#   NORMALISED_DATE         — date normalised to ISO, retained
+#   NORMALISED_CURRENCY     — currency standardised to ZAR, retained
+#   EXCLUDED_NULL_PK        — null primary key, excluded
 # ============================================================
 
+# ── Duplicate detection ───────────────────────────────────────
+duplicate_detection:
+  partition_key: transaction_id
+  order_by: transaction_timestamp
+  handling_action: DEDUPLICATED_KEEP_FIRST
+  dq_flag: DUPLICATE_DEDUPED
+
 # ── Null checks ───────────────────────────────────────────────
-# Fields that must not be null. Records violating these rules
-# should receive dq_flag = "NULL_REQUIRED".
-#
-# null_checks:
-#   fact_transactions:
-#     - transaction_id
-#     - account_id
-#     - transaction_date
-#     - amount
-#     - transaction_type
-#     - currency
-#     - channel
+null_checks:
+  fact_transactions:
+    fields:
+      - transaction_id
+      - account_id
+      - transaction_date
+      - amount
+      - transaction_type
+      - currency
+      - channel
+    handling_action: QUARANTINED
+    dq_flag: NULL_REQUIRED
+  accounts:
+    fields:
+      - account_id
+    handling_action: EXCLUDED_NULL_PK
+    dq_flag: NULL_REQUIRED
 
 # ── Type checks ───────────────────────────────────────────────
-# Fields with expected types. Records where values cannot be
-# cast should receive dq_flag = "TYPE_MISMATCH".
-#
-# type_checks:
-#   fact_transactions:
-#     amount: decimal
-#     transaction_date: date
-#     transaction_timestamp: timestamp
+# amount field delivered as string — two outcomes reported separately:
+#   CAST_TO_DECIMAL      — cast succeeded, record retained
+#   EXCLUDED_CAST_FAILED — cast failed (non-numeric), record excluded
+type_checks:
+  fact_transactions:
+    fields:
+      amount: decimal
+      transaction_date: date
+      transaction_timestamp: timestamp
+    handling_action_cast_ok: CAST_TO_DECIMAL
+    handling_action_cast_fail: EXCLUDED_CAST_FAILED
+    dq_flag: TYPE_MISMATCH
 
 # ── Value domain checks ───────────────────────────────────────
-# Fields constrained to a fixed set of values.
-#
-# domain_checks:
-#   transaction_type:
-#     allowed: [DEBIT, CREDIT, FEE, REVERSAL]
-#     dq_flag: TYPE_MISMATCH
-#   channel:
-#     allowed: [POS, APP, ATM, EFT, USSD, INTERNAL]
-#     dq_flag: TYPE_MISMATCH
-
-# ── Currency normalisation ────────────────────────────────────
-# Source data may contain currency variants. All values must be
-# standardised to "ZAR" in the Gold output. Records with
-# non-standard source values should receive dq_flag = "CURRENCY_VARIANT".
-#
-# currency_normalisation:
-#   target_value: ZAR
-#   flag_variants: true
+# Records with unrecognised transaction_type or channel cannot
+# appear in a valid Gold row (fixed domain per spec) — excluded.
+domain_checks:
+  transaction_type:
+    allowed: [DEBIT, CREDIT, FEE, REVERSAL]
+    handling_action: QUARANTINED
+    dq_flag: DOMAIN_INVALID
+  channel:
+    allowed: [POS, APP, ATM, EFT, USSD, INTERNAL]
+    handling_action: QUARANTINED
+    dq_flag: DOMAIN_INVALID
 
 # ── Date format checks ────────────────────────────────────────
-# Date fields must conform to ISO format (YYYY-MM-DD).
-# Records with unrecognised date formats should receive
-# dq_flag = "DATE_FORMAT".
-#
-# date_format_checks:
-#   - transaction_date
-#   - last_activity_date
+date_format_checks:
+  fields:
+    - transaction_date
+    - open_date
+    - last_activity_date
+    - dob
+  accepted_formats:
+    - "%Y-%m-%d"
+    - "%d/%m/%Y"
+    - epoch_integer
+  handling_action: NORMALISED_DATE
+  dq_flag: DATE_FORMAT
+
+# ── Currency normalisation ────────────────────────────────────
+currency_normalisation:
+  target_value: ZAR
+  flag_variants: true
+  variants:
+    - "R"
+    - rands
+    - "710"
+    - zar
+  handling_action: NORMALISED_CURRENCY
+  dq_flag: CURRENCY_VARIANT
 
 # ── Referential integrity checks ─────────────────────────────
-# Transactions referencing an account_id not present in
-# dim_accounts should receive dq_flag = "ORPHANED_ACCOUNT".
-#
-# referential_integrity:
-#   fact_transactions:
-#     - field: account_id
-#       references: dim_accounts.account_id
-#       dq_flag: ORPHANED_ACCOUNT
+# Orphaned transactions excluded from Gold (NULL FKs would fail
+# surrogate key validation).
+referential_integrity:
+  fact_transactions:
+    - field: account_id
+      references: dim_accounts.account_id
+      handling_action: QUARANTINED
+      dq_flag: ORPHANED_ACCOUNT

@@ -29,104 +29,82 @@ See output_schema_spec.md for the complete field-by-field specification.
 """
 
 import logging
-from datetime import date
 from pathlib import Path
-from ingest import load_pipeline_config
 from db import get_conn, write_delta, read_delta_as_view
+from ingest import load_pipeline_config
 
 logger = logging.getLogger(__name__)
 
-# Max signed Int64 value — used to keep hash-based surrogate keys in range
-_INT64_MAX = 9223372036854775807
 
-
-def run_provisioning(cfg: dict | None = None) -> None:
+def run_provisioning(cfg: dict | None = None) -> dict[str, int]:
     if cfg is None:
         cfg = load_pipeline_config()
 
-    silver_path = cfg["output"]["silver_path"]
-    gold_path   = cfg["output"]["gold_path"]
+    silver = cfg["output"]["silver_path"]
+    gold   = cfg["output"]["gold_path"]
+    counts: dict[str, int] = {}
 
-    # dim_customers — only needs silver_customers
     logger.info("Gold: building dim_customers ...")
     con = get_conn()
-    cnt = read_delta_as_view(con, f"{silver_path}/customers", "silver_customers")
-    logger.info("  silver_customers: %d rows", cnt)
-    _build_dim_customers(con, gold_path)
+    read_delta_as_view(con, f"{silver}/customers", "silver_customers")
+    counts["dim_customers"] = _build_dim_customers(con, gold)
     con.close()
-    del con
 
-    # dim_accounts — needs silver_accounts + gold_dim_customers
     logger.info("Gold: building dim_accounts ...")
     con = get_conn()
-    cnt = read_delta_as_view(con, f"{silver_path}/accounts", "silver_accounts")
-    logger.info("  silver_accounts: %d rows", cnt)
-    cnt = read_delta_as_view(con, f"{gold_path}/dim_customers", "gold_dim_customers")
-    logger.info("  gold_dim_customers: %d rows", cnt)
-    _build_dim_accounts(con, gold_path)
+    read_delta_as_view(con, f"{silver}/accounts",      "silver_accounts")
+    read_delta_as_view(con, f"{gold}/dim_customers",   "gold_dim_customers")
+    counts["dim_accounts"] = _build_dim_accounts(con, gold)
     con.close()
-    del con
 
-    # fact_transactions — needs silver_transactions + both dim tables
     logger.info("Gold: building fact_transactions ...")
-    con = get_conn()
-    cnt = read_delta_as_view(con, f"{silver_path}/transactions", "silver_transactions")
-    logger.info("  silver_transactions: %d rows", cnt)
-    cnt = read_delta_as_view(con, f"{gold_path}/dim_accounts", "gold_dim_accounts")
-    logger.info("  gold_dim_accounts: %d rows", cnt)
-    cnt = read_delta_as_view(con, f"{gold_path}/dim_customers", "gold_dim_customers")
-    logger.info("  gold_dim_customers: %d rows", cnt)
-    _build_fact_transactions(con, gold_path)
-    con.close()
-    del con
+    counts["fact_transactions"] = _build_fact_transactions(silver, gold)
 
     logger.info("Gold provisioning complete.")
+    return counts
 
 
-def _build_dim_customers(con, gold_path: str) -> None:
-    run_date = date.today().isoformat()
-    con.execute(f"""
+def _build_dim_customers(con, gold_path: str) -> int:
+    con.execute("""
         CREATE OR REPLACE VIEW gold_dim_customers AS
         SELECT
-            ABS(hash(customer_id)) % {_INT64_MAX}      AS customer_sk,
+            hash(customer_id) % 9223372036854775807 AS customer_sk,
             customer_id,
             gender,
             province,
             income_band,
             segment,
-            CAST(risk_score AS INTEGER)                 AS risk_score,
+            CAST(risk_score AS INTEGER) AS risk_score,
             kyc_status,
             CASE
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 65
-                    THEN '65+'
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 56
-                    THEN '56-65'
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 46
-                    THEN '46-55'
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 36
-                    THEN '36-45'
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 26
-                    THEN '26-35'
-                WHEN FLOOR(DATEDIFF('day', dob, DATE '{run_date}') / 365.25) >= 18
-                    THEN '18-25'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 65 THEN '65+'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 56 THEN '56-65'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 46 THEN '46-55'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 36 THEN '36-45'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 26 THEN '26-35'
+                WHEN FLOOR(DATEDIFF('day', dob, CURRENT_DATE) / 365.25) >= 18 THEN '18-25'
                 ELSE NULL
-            END                                         AS age_band
+            END AS age_band
         FROM silver_customers
         WHERE customer_id IS NOT NULL
     """)
-    write_delta(con, "SELECT * FROM gold_dim_customers",
-                Path(gold_path) / "dim_customers")
+    write_delta(con, "SELECT * FROM gold_dim_customers", Path(gold_path) / "dim_customers")
     cnt = con.execute("SELECT COUNT(*) FROM gold_dim_customers").fetchone()[0]
     logger.info("  -> gold/dim_customers: %d rows", cnt)
+    return cnt
 
 
-def _build_dim_accounts(con, gold_path: str) -> None:
-    con.execute(f"""
+def _build_dim_accounts(con, gold_path: str) -> int:
+    total = con.execute(
+        "SELECT COUNT(*) FROM silver_accounts WHERE account_id IS NOT NULL"
+    ).fetchone()[0]
+
+    con.execute("""
         CREATE OR REPLACE VIEW gold_dim_accounts AS
         SELECT
-            ABS(hash(sa.account_id)) % {_INT64_MAX}     AS account_sk,
+            hash(sa.account_id) % 9223372036854775807 AS account_sk,
             sa.account_id,
-            sa.customer_ref                              AS customer_id,
+            sa.customer_ref       AS customer_id,
             sa.account_type,
             sa.account_status,
             sa.open_date,
@@ -139,17 +117,46 @@ def _build_dim_accounts(con, gold_path: str) -> None:
         INNER JOIN gold_dim_customers dc ON sa.customer_ref = dc.customer_id
         WHERE sa.account_id IS NOT NULL
     """)
-    write_delta(con, "SELECT * FROM gold_dim_accounts",
-                Path(gold_path) / "dim_accounts")
+    write_delta(con, "SELECT * FROM gold_dim_accounts", Path(gold_path) / "dim_accounts")
     cnt = con.execute("SELECT COUNT(*) FROM gold_dim_accounts").fetchone()[0]
+
+    if dropped := total - cnt:
+        logger.warning(
+            "  dim_accounts: %d silver rows dropped (customer_ref not in dim_customers)", dropped
+        )
     logger.info("  -> gold/dim_accounts: %d rows", cnt)
+    return cnt
 
 
-def _build_fact_transactions(con, gold_path: str) -> None:
-    con.execute(f"""
-        CREATE OR REPLACE VIEW gold_fact_transactions AS
+def _build_fact_transactions(silver_path: str, gold_path: str) -> int:
+    # dim tables are small — load them fully into a fresh connection first,
+    # then stream silver_transactions through the join without holding all
+    # three PyArrow datasets open simultaneously
+    con = get_conn()
+
+    # pull dim tables in as real in-memory tables (they're tiny)
+    read_delta_as_view(con, f"{gold_path}/dim_accounts",  "gold_dim_accounts")
+    read_delta_as_view(con, f"{gold_path}/dim_customers", "gold_dim_customers")
+    con.execute("CREATE TABLE dim_accounts_mem  AS SELECT * FROM gold_dim_accounts")
+    con.execute("CREATE TABLE dim_customers_mem AS SELECT * FROM gold_dim_customers")
+    con.unregister("gold_dim_accounts")
+    con.unregister("gold_dim_customers")
+
+    # now register the big table — only dataset open at this point
+    read_delta_as_view(con, f"{silver_path}/transactions", "silver_transactions")
+
+    orphaned = con.execute(
+        "SELECT COUNT(*) FROM silver_transactions WHERE dq_flag = 'ORPHANED_ACCOUNT'"
+    ).fetchone()[0]
+    if orphaned:
+        logger.info("  fact_transactions: excluding %d ORPHANED_ACCOUNT rows", orphaned)
+
+    # materialise into a table so DuckDB can spill the join rather than
+    # trying to hold the full result in one contiguous allocation
+    con.execute("""
+        CREATE OR REPLACE TABLE fact_transactions_mat AS
         SELECT
-            ABS(hash(st.transaction_id)) % {_INT64_MAX}     AS transaction_sk,
+            hash(st.transaction_id) % 9223372036854775807 AS transaction_sk,
             st.transaction_id,
             da.account_sk,
             dc.customer_sk,
@@ -165,13 +172,19 @@ def _build_fact_transactions(con, gold_path: str) -> None:
             st.dq_flag,
             st.ingestion_timestamp
         FROM silver_transactions st
-        INNER JOIN gold_dim_accounts  da ON st.account_id  = da.account_id
-        INNER JOIN gold_dim_customers dc ON da.customer_id = dc.customer_id
-        WHERE st.transaction_id   IS NOT NULL
-          AND st.amount           IS NOT NULL
-          AND st.transaction_type IS NOT NULL
+        INNER JOIN dim_accounts_mem  da ON st.account_id  = da.account_id
+        INNER JOIN dim_customers_mem dc ON da.customer_id = dc.customer_id
+        WHERE st.transaction_id      IS NOT NULL
+          AND st.amount              IS NOT NULL
+          AND st.transaction_type    IS NOT NULL
+          AND st.transaction_date    IS NOT NULL
+          AND st.ingestion_timestamp IS NOT NULL
+          AND (st.dq_flag IS NULL OR st.dq_flag != 'ORPHANED_ACCOUNT')
     """)
-    write_delta(con, "SELECT * FROM gold_fact_transactions",
-                Path(gold_path) / "fact_transactions")
-    cnt = con.execute("SELECT COUNT(*) FROM gold_fact_transactions").fetchone()[0]
+    con.unregister("silver_transactions")
+
+    write_delta(con, "SELECT * FROM fact_transactions_mat", Path(gold_path) / "fact_transactions")
+    cnt = con.execute("SELECT COUNT(*) FROM fact_transactions_mat").fetchone()[0]
+    con.close()
     logger.info("  -> gold/fact_transactions: %d rows", cnt)
+    return cnt
